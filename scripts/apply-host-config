@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Install generated VFIO/libvirt host configuration for the next boot.
+set -Eeuo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: apply-host-config <generated-config-dir|answers.env>
+
+The generated directory is created by scripts/configure-winfusionwm. This script:
+  - backs up existing host VFIO/libvirt state,
+  - installs generated /etc/modprobe.d and /etc/modules-load.d snippets,
+  - defines the generated libvirt domain XML,
+  - regenerates initramfs when a supported tool is available.
+
+Run as root. Reboot after a successful apply so vfio-pci can claim the selected
+PCI devices during early boot.
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "$*" >&2
+}
+
+need_root() {
+  if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+    die "this script must run as root"
+  fi
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+backup_file_if_present() {
+  local file="$1"
+  if [[ -e "$file" ]]; then
+    cp -a -- "$file" "$BACKUP_DIR/$(basename "$file").before"
+  fi
+}
+
+verify_pci_ids() {
+  command -v lspci >/dev/null 2>&1 || {
+    note "warning: lspci not found; skipping PCI ID verification"
+    return 0
+  }
+
+  local devices ids index bdf expected line
+  IFS=' ' read -r -a devices <<< "${PASSTHROUGH_PCI_DEVICES:-}"
+  IFS=',' read -r -a ids <<< "${PASSTHROUGH_PCI_IDS:-}"
+
+  for index in "${!devices[@]}"; do
+    bdf="${devices[$index]}"
+    expected="${ids[$index]:-}"
+    [[ -n "$bdf" && -n "$expected" ]] || continue
+    line="$(lspci -nns "$bdf" 2>/dev/null || true)"
+    if [[ "$line" != *"[$expected]"* ]]; then
+      die "unexpected PCI device at $bdf; wanted [$expected], saw: ${line:-<missing>}"
+    fi
+  done
+}
+
+update_initramfs_all() {
+  if command -v update-initramfs >/dev/null 2>&1; then
+    update-initramfs -u -k all
+  elif command -v dracut >/dev/null 2>&1; then
+    dracut --force --regenerate-all
+  elif command -v mkinitcpio >/dev/null 2>&1; then
+    mkinitcpio -P
+  else
+    note "warning: no known initramfs update tool found; update initramfs manually before reboot"
+  fi
+}
+
+main() {
+  if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+    usage
+    [[ $# -eq 1 ]] && exit 0 || exit 1
+  fi
+
+  need_root
+  require_cmd install
+  require_cmd virsh
+
+  local input="$1" answers config_dir
+  if [[ -d "$input" ]]; then
+    config_dir="$(cd -- "$input" && pwd)"
+    answers="$config_dir/answers.env"
+  else
+    answers="$(readlink -f -- "$input")"
+    config_dir="$(cd -- "$(dirname -- "$answers")" && pwd)"
+  fi
+  [[ -f "$answers" ]] || die "missing generated answers file: $answers"
+
+  # shellcheck disable=SC1090
+  source "$answers"
+
+  : "${VM_NAME:?answers.env must define VM_NAME}"
+  : "${LIBVIRT_URI:=qemu:///system}"
+  : "${DOMAIN_XML:=$config_dir/$VM_NAME.xml}"
+  : "${VFIO_CONF:=$config_dir/vfio.conf}"
+  : "${MODULES_LOAD_CONF:=$config_dir/modules-load-vfio.conf}"
+
+  [[ -f "$DOMAIN_XML" ]] || die "missing domain XML: $DOMAIN_XML"
+  [[ -f "$VFIO_CONF" ]] || die "missing VFIO config: $VFIO_CONF"
+  [[ -f "$MODULES_LOAD_CONF" ]] || die "missing modules-load config: $MODULES_LOAD_CONF"
+
+  local backup_root stamp
+  backup_root="${BACKUP_ROOT:-/var/backups/winfusionwm}"
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  BACKUP_DIR="$backup_root/$VM_NAME-$stamp"
+  install -d -m 0755 "$BACKUP_DIR"
+
+  verify_pci_ids
+
+  backup_file_if_present /etc/modprobe.d/vfio.conf
+  backup_file_if_present /etc/modules-load.d/vfio.conf
+  if virsh -c "$LIBVIRT_URI" dominfo "$VM_NAME" >/dev/null 2>&1; then
+    virsh -c "$LIBVIRT_URI" dumpxml --inactive "$VM_NAME" >"$BACKUP_DIR/$VM_NAME.inactive.before.xml" || true
+  fi
+
+  install -m 0644 -- "$VFIO_CONF" /etc/modprobe.d/vfio.conf
+  install -m 0644 -- "$MODULES_LOAD_CONF" /etc/modules-load.d/vfio.conf
+  virsh -c "$LIBVIRT_URI" define "$DOMAIN_XML"
+  update_initramfs_all
+
+  cat <<EOF
+
+Applied generated host configuration for $VM_NAME.
+
+Backups: $BACKUP_DIR
+Installed: /etc/modprobe.d/vfio.conf
+Installed: /etc/modules-load.d/vfio.conf
+Defined:   $DOMAIN_XML
+
+Reboot this Linux host next. After reboot, verify each passthrough PCI function
+uses vfio-pci before starting the VM.
+EOF
+}
+
+main "$@"

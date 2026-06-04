@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Autodesk Fusion on Linux: Windows VM + GPU Passthrough</title>
+  <meta name="description" content="Detailed KVM/libvirt GPU-passthrough guide for running Autodesk Fusion in a Windows 11 VM from Linux, with topology and setup diagrams.">
+  <meta property="og:title" content="Autodesk Fusion on Linux: Windows VM + GPU Passthrough">
+  <meta property="og:description" content="Linux host. Windows 11 guest. Real GPU. Fusion without dual booting.">
+  <meta property="og:type" content="article">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Autodesk Fusion on Linux: Windows VM + GPU Passthrough">
+  <meta name="twitter:description" content="Linux host. Windows 11 guest. Real GPU. Fusion without dual booting.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="hero">
+    <nav class="topbar" aria-label="Article links">
+      <a href="#diagrams">Diagrams</a>
+      <a href="#build">Build sheet</a>
+      <a href="#troubleshooting">Troubleshooting</a>
+      <a href="./twitter-article.md">Twitter article</a>
+      <a href="./fusion-windows-vm.md">Markdown</a>
+    </nav>
+
+    <div class="hero-inner">
+      <p class="eyebrow">KVM · libvirt · VFIO · Windows 11</p>
+      <h1>Autodesk Fusion on Linux.</h1>
+      <p class="dek">Keep Linux as the daily OS. Run Fusion in a Windows 11 VM. Give Windows a real GPU through VFIO so Fusion sees the vendor driver.</p>
+
+      <div class="hero-cards" aria-label="Core constraints">
+        <div class="metric-card">
+          <span>Host display</span>
+          <strong>iGPU or host GPU</strong>
+          <p>Linux keeps its own display adapter.</p>
+        </div>
+        <div class="metric-card">
+          <span>Guest display</span>
+          <strong>Discrete GPU via VFIO</strong>
+          <p>Windows owns GPU + HDMI/DP audio.</p>
+        </div>
+        <div class="metric-card">
+          <span>Fusion path</span>
+          <strong>Vendor driver</strong>
+          <p>Not Wine, RDP, or Basic Display Adapter.</p>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <aside class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <a href="#summary">Summary</a>
+      <a href="#diagrams">Diagrams</a>
+      <a href="#hardware">Hardware</a>
+      <a href="#build">Build sheet</a>
+      <a href="#vfio">VFIO</a>
+      <a href="#vm">VM</a>
+      <a href="#windows">Windows</a>
+      <a href="#ops">Ops</a>
+      <a href="#troubleshooting">Troubleshooting</a>
+      <a href="#done">Done when</a>
+    </aside>
+
+    <article class="article">
+      <section id="summary" class="panel intro-panel">
+        <h2>Target architecture</h2>
+        <div class="architecture">
+          <div><span class="tag">Host</span><strong>Linux</strong><p>Owns iGPU or host GPU.</p></div>
+          <div class="arrow" aria-hidden="true">→</div>
+          <div><span class="tag">Guest</span><strong>Windows 11</strong><p>Owns dGPU through VFIO.</p></div>
+          <div class="arrow" aria-hidden="true">→</div>
+          <div><span class="tag">App</span><strong>Fusion</strong><p>Uses the real GPU driver.</p></div>
+        </div>
+        <div class="callout compact"><strong>Principle:</strong> Windows gets hardware that looks native. Linux keeps enough hardware to remain usable.</div>
+      </section>
+
+      <section id="diagrams" class="panel">
+        <div class="section-head"><span class="step-badge">D</span><h2>Diagrams first</h2></div>
+
+        <h3>Physical topology</h3>
+        <div class="diagram topology-diagram" role="img" aria-label="Linux uses iGPU or host GPU. Windows VM uses passed-through discrete GPU.">
+          <div class="node host"><span>Linux host</span><strong>iGPU / host GPU</strong><em>Desktop, browser, editor</em></div>
+          <div class="wire"><b>monitor A</b></div>
+          <div class="node monitor"><span>Display</span><strong>Linux screen</strong><em>motherboard HDMI/DP</em></div>
+          <div class="node vm"><span>Windows 11 VM</span><strong>VFIO dGPU</strong><em>Autodesk Fusion</em></div>
+          <div class="wire"><b>monitor B</b></div>
+          <div class="node monitor"><span>Display</span><strong>Fusion screen</strong><em>dGPU HDMI/DP</em></div>
+        </div>
+
+        <h3>Device ownership before and after VFIO</h3>
+        <div class="diagram ownership-diagram" role="img" aria-label="Before VFIO Linux drivers grab both GPUs. After VFIO Linux owns host GPU and vfio-pci owns guest GPU.">
+          <div class="lane"><span>Before</span><p>Linux drivers may claim every GPU.</p><code>amdgpu / nvidia / snd_hda_intel</code></div>
+          <div class="lane arrow-lane">→</div>
+          <div class="lane"><span>After</span><p>Guest GPU is reserved before host drivers load.</p><code>vfio-pci ids=GPU,AUDIO</code></div>
+        </div>
+
+        <h3>Build flow</h3>
+        <ol class="flow">
+          <li><b>BIOS</b><span>Enable VT-d/IOMMU. Pick Linux primary display.</span></li>
+          <li><b>Host</b><span>Install KVM/libvirt/OVMF/swtpm.</span></li>
+          <li><b>PCI</b><span>Find GPU IDs and IOMMU group.</span></li>
+          <li><b>VFIO</b><span>Bind guest GPU + audio to vfio-pci.</span></li>
+          <li><b>Windows</b><span>Install with virtio disk/network.</span></li>
+          <li><b>Driver</b><span>Install GPU vendor driver.</span></li>
+          <li><b>Fusion</b><span>Remove temp display. Run Fusion on dGPU.</span></li>
+        </ol>
+
+        <h3>VM device stack</h3>
+        <div class="stack-diagram" role="img" aria-label="Windows VM device stack: Q35, OVMF, TPM, virtio disk, virtio network, passed-through GPU.">
+          <div>Windows 11 + Fusion</div>
+          <div>Vendor GPU driver · virtio guest tools</div>
+          <div>Q35 · OVMF · TPM 2.0 · host-passthrough CPU</div>
+          <div>virtio disk · virtio network · VFIO GPU</div>
+          <div>KVM / QEMU / libvirt</div>
+          <div>Linux host</div>
+        </div>
+      </section>
+
+      <section id="hardware" class="panel">
+        <div class="section-head"><span class="step-badge">0</span><h2>Hardware topology</h2></div>
+        <table>
+          <thead><tr><th>Topology</th><th>Use it?</th><th>Why</th></tr></thead>
+          <tbody>
+            <tr><td>iGPU + discrete GPU</td><td>Best</td><td>Linux stays on motherboard HDMI/DP. Windows owns dGPU.</td></tr>
+            <tr><td>Two discrete GPUs</td><td>Good</td><td>Same isolation; more power/slots/cables.</td></tr>
+            <tr><td>One GPU total</td><td>Avoid first</td><td>Linux must surrender its only display while VM runs.</td></tr>
+          </tbody>
+        </table>
+        <div class="callout warning"><strong>Motherboard HDMI only works with an iGPU.</strong> Many Intel desktop CPUs and AMD APUs have one. Many Ryzen/Threadripper CPUs do not.</div>
+        <ul class="pill-list">
+          <li>IOMMU: AMD-Vi or Intel VT-d</li>
+          <li>GPU dedicated to Windows</li>
+          <li>Safe IOMMU group</li>
+          <li>Windows 11 ISO</li>
+          <li><code>virtio-win.iso</code></li>
+          <li>GPU vendor driver</li>
+          <li>Fusion installer</li>
+          <li>Input return path</li>
+        </ul>
+      </section>
+
+      <section id="build" class="panel step">
+        <div class="section-head"><span class="step-badge">1</span><h2>Build sheet</h2></div>
+        <h3>BIOS/UEFI</h3>
+        <ul>
+          <li>Enable SVM or VT-x.</li>
+          <li>Enable IOMMU / AMD-Vi / VT-d.</li>
+          <li>Enable iGPU if Linux uses motherboard HDMI/DP.</li>
+          <li>Primary display = Linux display adapter.</li>
+        </ul>
+        <pre><code>ls -l /dev/kvm</code></pre>
+
+        <h3>Host packages</h3>
+        <pre><code>sudo apt update
+sudo apt install qemu-kvm libvirt-daemon-system libvirt-clients virt-manager ovmf swtpm virtiofsd
+sudo usermod -aG libvirt,kvm "$USER"</code></pre>
+        <p>Log out/in.</p>
+        <pre><code>virsh -c qemu:///system list --all</code></pre>
+
+        <h3>Pick the Windows GPU</h3>
+        <pre><code>lspci -nn | grep -Ei 'vga|3d|audio'</code></pre>
+        <pre><code>42:00.0 VGA compatible controller: AMD Radeon RX 580 [1002:67df]
+42:00.1 Audio device: AMD HDMI Audio [1002:aaf0]</code></pre>
+        <pre><code>for d in /sys/kernel/iommu_groups/*/devices/*; do
+  echo "$(basename "$(dirname "$(dirname "$d")")") $(basename "$d") $(lspci -nns "${d##*/}")"
+done | sort -V</code></pre>
+        <div class="callout danger"><strong>Pass through GPU + audio together.</strong> Do not split an unsafe IOMMU group.</div>
+      </section>
+
+      <section id="vfio" class="panel step">
+        <div class="section-head"><span class="step-badge">2</span><h2>Bind Windows GPU to VFIO</h2></div>
+        <p><code>/etc/modprobe.d/vfio.conf</code> — replace IDs with yours:</p>
+        <pre><code>options vfio-pci ids=1002:67df,1002:aaf0 disable_idle_d3=1
+
+softdep amdgpu pre: vfio-pci
+softdep radeon pre: vfio-pci
+softdep snd_hda_intel pre: vfio-pci</code></pre>
+        <pre><code>printf '%s\n' vfio vfio_pci vfio_iommu_type1 | sudo tee /etc/modules-load.d/vfio.conf
+sudo update-initramfs -u -k all
+sudo reboot</code></pre>
+        <pre><code>for d in 0000:42:00.0 0000:42:00.1; do
+  echo -n "$d -&gt; "
+  basename "$(readlink /sys/bus/pci/devices/$d/driver)"
+done</code></pre>
+        <p>Expected: <code>vfio-pci</code> for both functions.</p>
+      </section>
+
+      <section id="vm" class="panel step">
+        <div class="section-head"><span class="step-badge">3</span><h2>VM settings</h2></div>
+        <table>
+          <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td>Chipset</td><td>Q35</td></tr>
+            <tr><td>Firmware</td><td>UEFI/OVMF</td></tr>
+            <tr><td>TPM</td><td>Emulated TPM 2.0 (<code>swtpm</code>)</td></tr>
+            <tr><td>CPU</td><td>host-passthrough</td></tr>
+            <tr><td>vCPU / RAM</td><td>6-8 vCPU / 16-24 GB</td></tr>
+            <tr><td>Disk</td><td>150-250 GB qcow2/raw, virtio bus</td></tr>
+            <tr><td>Network</td><td>virtio</td></tr>
+            <tr><td>ISOs</td><td>Windows + <code>virtio-win.iso</code></td></tr>
+            <tr><td>Temporary display</td><td>QXL/SPICE or virtio display</td></tr>
+          </tbody>
+        </table>
+        <p>If Windows cannot see the disk, load the virtio storage driver.</p>
+      </section>
+
+      <section id="windows" class="panel step">
+        <div class="section-head"><span class="step-badge">4</span><h2>Attach GPU and install Windows</h2></div>
+        <h3>Attach both PCI functions</h3>
+        <pre><code>&lt;hostdev mode='subsystem' type='pci' managed='yes'&gt;
+  &lt;source&gt;
+    &lt;address domain='0x0000' bus='0x42' slot='0x00' function='0x0'/&gt;
+  &lt;/source&gt;
+&lt;/hostdev&gt;
+
+&lt;hostdev mode='subsystem' type='pci' managed='yes'&gt;
+  &lt;source&gt;
+    &lt;address domain='0x0000' bus='0x42' slot='0x00' function='0x1'/&gt;
+  &lt;/source&gt;
+&lt;/hostdev&gt;</code></pre>
+        <h3>Install order</h3>
+        <ol>
+          <li>Install Windows.</li>
+          <li>Install virtio guest tools.</li>
+          <li>Install GPU vendor driver.</li>
+          <li>Reboot.</li>
+          <li>Install Fusion.</li>
+        </ol>
+        <h3>Remove temporary display after GPU works</h3>
+        <pre><code>&lt;video&gt;
+  &lt;model type='none'/&gt;
+&lt;/video&gt;</code></pre>
+        <h3>Health check</h3>
+        <pre><code>Get-PnpDevice -PresentOnly -Class Display |
+  Format-List FriendlyName,Problem,ConfigManagerErrorCode
+
+Get-CimInstance Win32_VideoController |
+  Format-List Name,Status,VideoModeDescription,CurrentHorizontalResolution,CurrentVerticalResolution</code></pre>
+        <p>Expected: <code>CM_PROB_NONE</code>, <code>OK</code>, real monitor resolution.</p>
+      </section>
+
+      <section id="ops" class="panel step">
+        <div class="section-head"><span class="step-badge">5</span><h2>Input, files, operations</h2></div>
+        <div class="split-cards">
+          <div class="card"><h3>Input</h3><ul><li>Best: USB switch or dedicated keyboard/mouse.</li><li>Live passthrough: live only; do not persist your only input devices.</li></ul></div>
+          <div class="card"><h3>Files</h3><pre><code>sshfs fusion:C:/Users/you/Documents/FusionExports ~/fusion-stls \
+  -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,idmap=user</code></pre></div>
+        </div>
+        <pre><code>virsh -c qemu:///system start win11-fusion
+virsh -c qemu:///system shutdown win11-fusion</code></pre>
+        <div class="callout danger">Avoid <code>virsh destroy</code>. Some GPUs need a host reboot after forced VM poweroff.</div>
+      </section>
+
+      <section id="troubleshooting" class="panel">
+        <div class="section-head"><span class="step-badge">TS</span><h2>Troubleshooting</h2></div>
+        <table>
+          <thead><tr><th>Symptom</th><th>Fix</th></tr></thead>
+          <tbody>
+            <tr><td>800x600, resolution locked</td><td>Re-enable GPU in Windows.</td></tr>
+            <tr><td>Black guest display</td><td>Boot temporary SPICE/QXL. Repair GPU driver. Remove temporary display.</td></tr>
+            <tr><td>Installer cannot see disk</td><td>Load virtio storage driver.</td></tr>
+            <tr><td>Windows has no network</td><td>Install virtio network driver.</td></tr>
+            <tr><td>Linux grabs guest GPU</td><td>Check VFIO config, initramfs, BIOS primary display.</td></tr>
+            <tr><td>Fusion graphics warning</td><td>Install vendor GPU driver. Avoid Microsoft Basic Display Adapter.</td></tr>
+          </tbody>
+        </table>
+        <h3>800x600 fix</h3>
+        <pre><code>Get-PnpDevice -PresentOnly -Class Display |
+  Where-Object FriendlyName -match 'Radeon|NVIDIA|Intel' |
+  Enable-PnpDevice -Confirm:$false</code></pre>
+        <h3>Linux binding check</h3>
+        <pre><code>lspci -k -s 42:00.0</code></pre>
+        <p>Expected: <code>Kernel driver in use: vfio-pci</code>.</p>
+      </section>
+
+      <section id="done" class="panel checklist-panel">
+        <div class="section-head"><span class="step-badge">✓</span><h2>Done when</h2></div>
+        <ul class="checklist">
+          <li>Linux display is on iGPU/host GPU.</li>
+          <li>Windows GPU binds to <code>vfio-pci</code> on Linux boot.</li>
+          <li>VM uses Q35 + OVMF + TPM + virtio disk/network.</li>
+          <li>Windows has virtio drivers.</li>
+          <li>Windows has vendor GPU driver.</li>
+          <li>Fusion runs on passed-through GPU.</li>
+          <li>Temporary emulated display is removed.</li>
+          <li>Input return path exists.</li>
+          <li>Shutdown is graceful.</li>
+        </ul>
+      </section>
+    </article>
+  </main>
+</body>
+</html>

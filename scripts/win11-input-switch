@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Hot-switch configured USB input devices between the Linux host and a running
+# Windows VM. Device IDs and return commands are read from a generated config
+# file, usually ~/.config/winfusionwm/<vm-name>/input-switch.env.
+
+CONFIG_PATH="${WINFUSION_INPUT_CONFIG:-}"
+ASSUME_YES=0
+ACTION=""
+
+usage() {
+  cat <<'EOF'
+Usage: win11-input-switch [--config PATH] [--yes] <vm|windows|host|linux|toggle|status>
+
+Switch configured USB keyboard/mouse devices between Linux and a running Windows
+VM using live-only libvirt USB hostdev attach/detach.
+
+Options:
+  --config PATH  Generated input-switch.env from scripts/configure-winfusionwm.
+                 If omitted, WINFUSION_INPUT_CONFIG is used; if that is unset,
+                 the script searches ~/.config/winfusionwm/*/input-switch.env.
+  -y, --yes      Do not prompt before handing input to the VM.
+  -h, --help     Show this help.
+
+The config file must define INPUT_DEVICES entries formatted as:
+  label|0xVVVV|0xPPPP|Human readable description
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "$*" >&2
+}
+
+find_default_config() {
+  if [[ -n "$CONFIG_PATH" ]]; then
+    return 0
+  fi
+
+  local candidates=()
+  if [[ -f ./input-switch.env ]]; then
+    candidates+=("$(pwd)/input-switch.env")
+  fi
+  while IFS= read -r -d '' file; do
+    candidates+=("$file")
+  done < <(find "${XDG_CONFIG_HOME:-$HOME/.config}/winfusionwm" -mindepth 2 -maxdepth 2 -name input-switch.env -print0 2>/dev/null || true)
+
+  case "${#candidates[@]}" in
+    0) die "no input-switch.env found; pass --config PATH or run scripts/configure-winfusionwm" ;;
+    1) CONFIG_PATH="${candidates[0]}" ;;
+    *)
+      note "multiple input switch configs found:"
+      printf '  %s\n' "${candidates[@]}" >&2
+      die "pass --config PATH"
+      ;;
+  esac
+}
+
+load_config() {
+  find_default_config
+  [[ -f "$CONFIG_PATH" ]] || die "missing config: $CONFIG_PATH"
+  # shellcheck disable=SC1090
+  source "$CONFIG_PATH"
+
+  VM_NAME="${VM_NAME:-win11-fusion}"
+  LIBVIRT_URI="${LIBVIRT_URI:-qemu:///system}"
+  HOST_LABEL="${HOST_LABEL:-Linux host}"
+  RETURN_FROM_WINDOWS_CMD="${RETURN_FROM_WINDOWS_CMD:-}"
+  WINDOWS_HELPER_PATH="${WINDOWS_HELPER_PATH:-}"
+
+  if ! declare -p INPUT_DEVICES >/dev/null 2>&1; then
+    die "$CONFIG_PATH must define INPUT_DEVICES"
+  fi
+  if ! declare -p ATTACH_ORDER >/dev/null 2>&1; then
+    ATTACH_ORDER=()
+  fi
+  if ! declare -p DETACH_ORDER >/dev/null 2>&1; then
+    DETACH_ORDER=()
+  fi
+
+  declare -gA DEVICE_VENDOR=()
+  declare -gA DEVICE_PRODUCT=()
+  declare -gA DEVICE_DESC=()
+  declare -gA DEVICE_IS_KEYBOARD=()
+  declare -ga STATUS_ORDER=()
+
+  local spec name vendor product desc text
+  for spec in "${INPUT_DEVICES[@]}"; do
+    IFS='|' read -r name vendor product desc <<< "$spec"
+    [[ -n "${name:-}" && -n "${vendor:-}" && -n "${product:-}" ]] || die "bad INPUT_DEVICES entry: $spec"
+    vendor="${vendor,,}"
+    product="${product,,}"
+    [[ "$vendor" == 0x* ]] || vendor="0x$vendor"
+    [[ "$product" == 0x* ]] || product="0x$product"
+    DEVICE_VENDOR[$name]="$vendor"
+    DEVICE_PRODUCT[$name]="$product"
+    DEVICE_DESC[$name]="${desc:-$name}"
+    STATUS_ORDER+=("$name")
+    text="${name,,} ${desc,,}"
+    if [[ "$text" == *keyboard* || "$text" == *kbd* ]]; then
+      DEVICE_IS_KEYBOARD[$name]=1
+    else
+      DEVICE_IS_KEYBOARD[$name]=0
+    fi
+  done
+
+  if [[ ${#STATUS_ORDER[@]} -eq 0 ]]; then
+    die "$CONFIG_PATH did not configure any input devices"
+  fi
+
+  if [[ ${#ATTACH_ORDER[@]} -eq 0 ]]; then
+    local item
+    for item in "${STATUS_ORDER[@]}"; do
+      [[ ${DEVICE_IS_KEYBOARD[$item]} -eq 0 ]] && ATTACH_ORDER+=("$item")
+    done
+    for item in "${STATUS_ORDER[@]}"; do
+      [[ ${DEVICE_IS_KEYBOARD[$item]} -eq 1 ]] && ATTACH_ORDER+=("$item")
+    done
+  fi
+
+  if [[ ${#DETACH_ORDER[@]} -eq 0 ]]; then
+    local item
+    for item in "${STATUS_ORDER[@]}"; do
+      [[ ${DEVICE_IS_KEYBOARD[$item]} -eq 1 ]] && DETACH_ORDER+=("$item")
+    done
+    for item in "${STATUS_ORDER[@]}"; do
+      [[ ${DEVICE_IS_KEYBOARD[$item]} -eq 0 ]] && DETACH_ORDER+=("$item")
+    done
+  fi
+}
+
+parse_args() {
+  while (($#)); do
+    case "$1" in
+      --config)
+        shift
+        [[ $# -gt 0 ]] || die "--config requires a path"
+        CONFIG_PATH="$1"
+        ;;
+      --config=*)
+        CONFIG_PATH="${1#--config=}"
+        ;;
+      -y|--yes)
+        ASSUME_YES=1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      vm|windows|host|linux|toggle|status)
+        [[ -z "$ACTION" ]] || die "only one action may be specified"
+        ACTION="$1"
+        ;;
+      *)
+        usage >&2
+        die "unknown argument: $1"
+        ;;
+    esac
+    shift
+  done
+  [[ -n "$ACTION" ]] || ACTION="status"
+}
+
+virsh_cmd() {
+  virsh -c "$LIBVIRT_URI" "$@"
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+require_tools() {
+  require_cmd virsh
+  require_cmd xmllint
+  require_cmd lsusb
+  require_cmd mktemp
+}
+
+usb_pair() {
+  local name="$1"
+  printf '%s:%s' "${DEVICE_VENDOR[$name]#0x}" "${DEVICE_PRODUCT[$name]#0x}"
+}
+
+host_has_device() {
+  local name="$1"
+  lsusb -d "$(usb_pair "$name")" >/dev/null 2>&1
+}
+
+is_running() {
+  local state
+  state="$(virsh_cmd domstate "$VM_NAME" 2>/dev/null || true)"
+  [[ "$state" == running* ]]
+}
+
+require_running() {
+  is_running || die "$VM_NAME is not running; start it before switching input to Windows"
+}
+
+live_xml() {
+  virsh_cmd dumpxml "$VM_NAME"
+}
+
+hostdev_xpath() {
+  local name="$1"
+  local vendor="${DEVICE_VENDOR[$name]}"
+  local product="${DEVICE_PRODUCT[$name]}"
+  printf "//hostdev[@mode='subsystem' and @type='usb' and source/vendor/@id='%s' and source/product/@id='%s']" \
+    "$vendor" "$product"
+}
+
+attached_to_vm() {
+  local name="$1"
+  is_running || return 1
+
+  local xpath count
+  xpath="$(hostdev_xpath "$name")"
+  count="$(live_xml | xmllint --xpath "string(count($xpath))" - 2>/dev/null || printf '0')"
+  [[ "$count" != "0" ]]
+}
+
+hostdev_alias() {
+  local name="$1"
+  local xpath
+  xpath="$(hostdev_xpath "$name")"
+  live_xml | xmllint --xpath "string(($xpath/alias/@name)[1])" - 2>/dev/null || true
+}
+
+write_hostdev_xml() {
+  local name="$1"
+  local path="$2"
+  cat >"$path" <<EOF
+<hostdev mode='subsystem' type='usb' managed='yes'>
+  <source>
+    <vendor id='${DEVICE_VENDOR[$name]}'/>
+    <product id='${DEVICE_PRODUCT[$name]}'/>
+  </source>
+</hostdev>
+EOF
+}
+
+with_hostdev_xml() {
+  local name="$1"
+  local var_name="$2"
+  local tmp
+  tmp="$(mktemp --tmpdir "win11-input-${name}.XXXXXX.xml")"
+  write_hostdev_xml "$name" "$tmp"
+  printf -v "$var_name" '%s' "$tmp"
+}
+
+cleanup_files=()
+cleanup() {
+  local file
+  for file in "${cleanup_files[@]}"; do
+    [[ -n "$file" && -e "$file" ]] && rm -f -- "$file"
+  done
+  return 0
+}
+trap cleanup EXIT
+
+status_one() {
+  local name="$1"
+  local location="missing/unknown"
+
+  if attached_to_vm "$name"; then
+    location="Windows VM"
+  elif host_has_device "$name"; then
+    location="$HOST_LABEL"
+  fi
+
+  printf '%-14s %-11s %-16s %s\n' \
+    "$name" "$(usb_pair "$name")" "$location" "${DEVICE_DESC[$name]}"
+}
+
+action_status() {
+  printf '%-14s %-11s %-16s %s\n' "device" "usb-id" "location" "description"
+  printf '%-14s %-11s %-16s %s\n' "------" "------" "--------" "-----------"
+  local name
+  for name in "${STATUS_ORDER[@]}"; do
+    status_one "$name"
+  done
+}
+
+confirm_vm_switch() {
+  (( ASSUME_YES )) && return 0
+
+  cat >&2 <<EOF
+About to hand configured USB input devices to $VM_NAME.
+$HOST_LABEL will not receive those devices again until they are detached.
+EOF
+  if [[ -n "$RETURN_FROM_WINDOWS_CMD" ]]; then
+    cat >&2 <<EOF
+
+Return path from inside Windows:
+  $RETURN_FROM_WINDOWS_CMD
+EOF
+  fi
+  if [[ -n "$WINDOWS_HELPER_PATH" ]]; then
+    cat >&2 <<EOF
+
+Generated Windows helper:
+  $WINDOWS_HELPER_PATH
+EOF
+  fi
+
+  if [[ ! -t 0 ]]; then
+    die "refusing non-interactive switch to VM without --yes"
+  fi
+
+  local reply
+  read -r -p "Type 'vm' to continue: " reply
+  [[ "$reply" == "vm" ]] || die "cancelled"
+}
+
+preflight_vm_switch() {
+  require_running
+
+  local name failures=0
+  for name in "${STATUS_ORDER[@]}"; do
+    if attached_to_vm "$name"; then
+      continue
+    fi
+    if ! host_has_device "$name"; then
+      note "missing on host and not already attached to VM: $name ($(usb_pair "$name") ${DEVICE_DESC[$name]})"
+      failures=$((failures + 1))
+    fi
+  done
+
+  (( failures == 0 )) || die "cannot switch to VM until all configured devices are present"
+}
+
+wait_for_host_device() {
+  local name="$1"
+  local i
+  for i in {1..20}; do
+    host_has_device "$name" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+attach_one() {
+  local name="$1"
+  if attached_to_vm "$name"; then
+    note "already in VM: $name (${DEVICE_DESC[$name]})"
+    return 0
+  fi
+
+  local xml
+  with_hostdev_xml "$name" xml
+  cleanup_files+=("$xml")
+
+  note "attaching to VM: $name (${DEVICE_DESC[$name]})"
+  virsh_cmd attach-device "$VM_NAME" "$xml" --live >/dev/null
+}
+
+detach_one() {
+  local name="$1"
+  if ! attached_to_vm "$name"; then
+    note "already on host/not attached: $name (${DEVICE_DESC[$name]})"
+    return 0
+  fi
+
+  local xml
+  with_hostdev_xml "$name" xml
+  cleanup_files+=("$xml")
+
+  note "detaching to $HOST_LABEL: $name (${DEVICE_DESC[$name]})"
+  if ! virsh_cmd detach-device "$VM_NAME" "$xml" --live >/dev/null 2>&1; then
+    local alias
+    alias="$(hostdev_alias "$name")"
+    [[ -n "$alias" ]] || die "detach failed for $name and no live libvirt alias was found"
+    virsh_cmd detach-device-alias "$VM_NAME" "$alias" --live >/dev/null
+  fi
+
+  wait_for_host_device "$name" || note "warning: $name did not reappear in lsusb yet"
+}
+
+action_vm() {
+  preflight_vm_switch
+
+  local already_all=1 name
+  for name in "${STATUS_ORDER[@]}"; do
+    attached_to_vm "$name" || already_all=0
+  done
+  if (( already_all )); then
+    note "all configured input devices are already attached to $VM_NAME"
+    return 0
+  fi
+
+  confirm_vm_switch
+
+  local attached_now=()
+  for name in "${ATTACH_ORDER[@]}"; do
+    if ! attached_to_vm "$name"; then
+      if attach_one "$name"; then
+        attached_now+=("$name")
+      else
+        note "attach failed for $name; rolling back devices attached by this run"
+        local rollback
+        for rollback in "${attached_now[@]}"; do
+          detach_one "$rollback" || true
+        done
+        return 1
+      fi
+    fi
+  done
+
+  note "input is now attached to $VM_NAME"
+}
+
+action_host() {
+  if ! is_running; then
+    note "$VM_NAME is not running; nothing live to detach"
+    action_status
+    return 0
+  fi
+
+  local name
+  for name in "${DETACH_ORDER[@]}"; do
+    detach_one "$name"
+  done
+
+  note "input is now returned to $HOST_LABEL"
+}
+
+action_toggle() {
+  local name
+  for name in "${STATUS_ORDER[@]}"; do
+    if attached_to_vm "$name"; then
+      action_host
+      return
+    fi
+  done
+  action_vm
+}
+
+main() {
+  parse_args "$@"
+  load_config
+  require_tools
+
+  case "$ACTION" in
+    vm|windows) action_vm ;;
+    host|linux) action_host ;;
+    toggle) action_toggle ;;
+    status) action_status ;;
+    *) die "unhandled action: $ACTION" ;;
+  esac
+}
+
+main "$@"

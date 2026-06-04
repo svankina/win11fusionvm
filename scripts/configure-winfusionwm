@@ -1,0 +1,1030 @@
+#!/usr/bin/env python3
+"""Infer or ask for Windows/Fusion GPU-passthrough VM settings.
+
+The script writes host-specific files outside the repository by default, so the
+repository can stay machine-neutral while each host gets reviewable generated
+configuration.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import textwrap
+import uuid
+from pathlib import Path
+from typing import Iterable
+from xml.sax.saxutils import escape as xml_escape
+
+ID_RE = re.compile(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\]")
+BDF_RE = re.compile(r"^(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+FULL_BDF_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+USB_ID_RE = re.compile(r"^([0-9a-fA-F]{4}):([0-9a-fA-F]{4})$")
+
+
+def run(cmd: list[str], timeout: int = 10) -> str:
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    return completed.stdout
+
+
+def command_exists(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def normalize_bdf(value: str) -> str:
+    value = value.strip().lower()
+    if not BDF_RE.match(value):
+        raise ValueError(f"not a PCI address: {value}")
+    if not FULL_BDF_RE.match(value):
+        value = "0000:" + value
+    return value
+
+
+def shell_quote(value: object) -> str:
+    return shlex.quote(str(value))
+
+
+def ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def cmd_quote(value: str) -> str:
+    return '"' + value.replace('"', r'\"') + '"'
+
+
+def ahk_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "``'") + "'"
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def sys_device_path(bdf: str) -> Path:
+    return Path("/sys/bus/pci/devices") / bdf
+
+
+def current_driver(bdf: str) -> str:
+    driver = sys_device_path(bdf) / "driver"
+    if driver.exists():
+        try:
+            return driver.resolve().name
+        except OSError:
+            return "unknown"
+    return "unbound"
+
+
+def boot_vga(bdf: str) -> str:
+    return read_text(sys_device_path(bdf) / "boot_vga") or "?"
+
+
+def iommu_group(bdf: str) -> str:
+    link = sys_device_path(bdf) / "iommu_group"
+    if link.exists():
+        try:
+            return link.resolve().name
+        except OSError:
+            return "?"
+    return "?"
+
+
+def lspci_line(bdf: str) -> str:
+    return run(["lspci", "-Dnn", "-s", bdf]).strip()
+
+
+def pci_id_from_line(line: str) -> str:
+    matches = ID_RE.findall(line)
+    return matches[-1].lower() if matches else ""
+
+
+def pci_info(bdf: str, fallback_id: str = "") -> dict[str, str]:
+    bdf = normalize_bdf(bdf)
+    line = lspci_line(bdf)
+    return {
+        "bdf": bdf,
+        "id": pci_id_from_line(line) or fallback_id.lower(),
+        "desc": line.split(" ", 1)[1] if " " in line else line,
+        "line": line,
+        "driver": current_driver(bdf),
+        "boot_vga": boot_vga(bdf),
+        "iommu_group": iommu_group(bdf),
+    }
+
+
+def discover_gpus() -> list[dict[str, str]]:
+    out = run(["lspci", "-Dnn"])
+    gpus: list[dict[str, str]] = []
+    for line in out.splitlines():
+        lower = line.lower()
+        if not (
+            "vga compatible controller" in lower
+            or "3d controller" in lower
+            or "display controller" in lower
+        ):
+            continue
+        bdf = line.split()[0]
+        info = pci_info(bdf)
+        if not info["line"]:
+            info["line"] = line
+            info["desc"] = line.split(" ", 1)[1]
+            info["id"] = pci_id_from_line(line)
+        gpus.append(info)
+    return gpus
+
+
+def same_slot_audio_candidates(gpu_bdf: str) -> list[dict[str, str]]:
+    domain, bus, slot_func = gpu_bdf.split(":")
+    slot = slot_func.split(".")[0]
+    candidates: list[str] = []
+
+    same_slot = f"{domain}:{bus}:{slot}.1"
+    line = lspci_line(same_slot)
+    if "audio" in line.lower():
+        candidates.append(same_slot)
+
+    group_path = sys_device_path(gpu_bdf) / "iommu_group" / "devices"
+    if group_path.exists():
+        for item in sorted(group_path.iterdir()):
+            bdf = item.name
+            if bdf == gpu_bdf or bdf in candidates:
+                continue
+            line = lspci_line(bdf)
+            if "audio" in line.lower():
+                candidates.append(bdf)
+
+    return [pci_info(bdf) for bdf in candidates]
+
+
+def format_pci_option(info: dict[str, str]) -> str:
+    parts = [info["bdf"]]
+    if info.get("id"):
+        parts.append(f"[{info['id']}]")
+    if info.get("iommu_group"):
+        parts.append(f"iommu={info['iommu_group']}")
+    if info.get("boot_vga"):
+        parts.append(f"boot_vga={info['boot_vga']}")
+    if info.get("driver"):
+        parts.append(f"driver={info['driver']}")
+    desc = info.get("desc") or info.get("line") or ""
+    return " ".join(parts) + (f" — {desc}" if desc else "")
+
+
+def unique_ordered(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+class Prompter:
+    def __init__(self, non_interactive: bool = False):
+        self.interactive = (not non_interactive) and sys.stdin.isatty()
+
+    def ask(self, label: str, default: str | None = None, required: bool = True) -> str:
+        if not self.interactive:
+            if default is not None:
+                return str(default)
+            if required:
+                raise SystemExit(f"missing required value in non-interactive mode: {label}")
+            return ""
+
+        while True:
+            suffix = ""
+            if default not in (None, ""):
+                suffix = f" [{default}]"
+            elif not required:
+                suffix = " [blank to skip]"
+            value = input(f"{label}{suffix}: ").strip()
+            if value:
+                return value
+            if default is not None:
+                return str(default)
+            if not required:
+                return ""
+            print("  value is required", file=sys.stderr)
+
+    def yes_no(self, label: str, default: bool = False) -> bool:
+        if not self.interactive:
+            return default
+        default_text = "Y/n" if default else "y/N"
+        while True:
+            value = input(f"{label} [{default_text}]: ").strip().lower()
+            if not value:
+                return default
+            if value in {"y", "yes"}:
+                return True
+            if value in {"n", "no"}:
+                return False
+            print("  answer yes or no", file=sys.stderr)
+
+    def choose(
+        self,
+        title: str,
+        options: list[str],
+        default_index: int | None = None,
+        allow_none: bool = False,
+    ) -> int | None:
+        if not options:
+            return None
+        if not self.interactive:
+            return default_index if default_index is not None else (None if allow_none else 0)
+
+        print(title)
+        for index, option in enumerate(options, start=1):
+            marker = "*" if default_index is not None and index - 1 == default_index else " "
+            print(f" {marker} {index}. {option}")
+        if allow_none:
+            print("   0. none")
+        while True:
+            default = "0" if allow_none and default_index is None else (
+                str(default_index + 1) if default_index is not None else "1"
+            )
+            value = input(f"Choose [{default}]: ").strip()
+            if not value:
+                value = default
+            if allow_none and value == "0":
+                return None
+            if value.isdigit() and 1 <= int(value) <= len(options):
+                return int(value) - 1
+            print("  choose one of the listed numbers", file=sys.stderr)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate host-specific Windows/Fusion GPU-passthrough VM configuration.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--vm-name", default=os.environ.get("VM_NAME", "win11-fusion"))
+    parser.add_argument("--output-dir", help="Directory for generated host-specific files")
+    parser.add_argument("--libvirt-uri", default=os.environ.get("LIBVIRT_URI", "qemu:///system"))
+    parser.add_argument("--guest-gpu", default=os.environ.get("GUEST_GPU_PCI", ""), help="PCI BDF of the GPU to pass through")
+    parser.add_argument("--guest-gpu-id", default=os.environ.get("GUEST_GPU_ID", ""), help="vendor:device ID if lspci cannot infer it")
+    parser.add_argument("--guest-audio", default=os.environ.get("GUEST_AUDIO_PCI", ""), help="PCI BDF of the GPU audio function; use 'none' to skip")
+    parser.add_argument("--guest-audio-id", default=os.environ.get("GUEST_AUDIO_ID", ""))
+    parser.add_argument("--memory-mib", type=int, default=int(os.environ.get("VM_MEMORY_MIB", "0") or 0))
+    parser.add_argument("--vcpus", type=int, default=int(os.environ.get("VM_VCPUS", "0") or 0))
+    parser.add_argument("--disk-path", default=os.environ.get("VM_DISK_PATH", ""))
+    parser.add_argument("--disk-size", default=os.environ.get("VM_DISK_SIZE", "200G"))
+    parser.add_argument("--windows-iso", default=os.environ.get("WINDOWS_ISO", None), help="Windows installer ISO; empty string omits it")
+    parser.add_argument("--virtio-iso", default=os.environ.get("VIRTIO_ISO", None), help="virtio-win ISO; empty string omits it")
+    parser.add_argument("--ovmf-code", default=os.environ.get("OVMF_CODE", ""))
+    parser.add_argument("--ovmf-vars", default=os.environ.get("OVMF_VARS", ""))
+    parser.add_argument("--machine-type", default=os.environ.get("QEMU_MACHINE", "q35"))
+    parser.add_argument("--network", default=os.environ.get("LIBVIRT_NETWORK", ""))
+    parser.add_argument("--skip-input", action="store_true", help="Do not ask about live USB input switching")
+    parser.add_argument("--configure-input", action="store_true", help="Force live USB input switch prompts")
+    parser.add_argument("--non-interactive", action="store_true", help="Use inferred/default values and fail if a required value is unknown")
+    return parser.parse_args()
+
+
+def default_memory_mib() -> int:
+    mem_total_mib = 0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_mib = int(line.split()[1]) // 1024
+                break
+    except OSError:
+        pass
+    if mem_total_mib >= 49152:
+        return 24576
+    if mem_total_mib >= 24576:
+        return 16384
+    if mem_total_mib:
+        return max(4096, mem_total_mib // 2)
+    return 16384
+
+
+def default_vcpus() -> int:
+    cpus = os.cpu_count() or 4
+    if cpus >= 16:
+        return 8
+    if cpus >= 8:
+        return 6
+    return max(2, cpus // 2)
+
+
+def find_first_existing(candidates: Iterable[str]) -> str:
+    for candidate in candidates:
+        expanded = os.path.expanduser(candidate)
+        if expanded and Path(expanded).exists():
+            return expanded
+    return ""
+
+
+def discover_ovmf_code() -> str:
+    return find_first_existing(
+        [
+            "/usr/share/OVMF/OVMF_CODE_4M.ms.fd",
+            "/usr/share/OVMF/OVMF_CODE.secboot.fd",
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd",
+            "/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd",
+        ]
+    )
+
+
+def discover_ovmf_vars() -> str:
+    return find_first_existing(
+        [
+            "/usr/share/OVMF/OVMF_VARS_4M.ms.fd",
+            "/usr/share/OVMF/OVMF_VARS.secboot.fd",
+            "/usr/share/OVMF/OVMF_VARS.fd",
+            "/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd",
+            "/usr/share/edk2-ovmf/x64/OVMF_VARS.secboot.fd",
+        ]
+    )
+
+
+def discover_iso(patterns: Iterable[str]) -> str:
+    matches: list[Path] = []
+    for pattern in patterns:
+        matches.extend(Path(p).expanduser() for p in glob.glob(os.path.expanduser(pattern)))
+    existing = [p for p in matches if p.is_file()]
+    existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return str(existing[0]) if existing else ""
+
+
+def discover_network(libvirt_uri: str) -> str:
+    out = run(["virsh", "-c", libvirt_uri, "net-list", "--all", "--name"])
+    names = [line.strip() for line in out.splitlines() if line.strip()]
+    if "default" in names:
+        return "default"
+    return names[0] if names else "default"
+
+
+def discover_gateway(libvirt_uri: str, network: str) -> str:
+    xml = run(["virsh", "-c", libvirt_uri, "net-dumpxml", network])
+    match = re.search(r"<ip\s+[^>]*address=['\"]([^'\"]+)['\"]", xml)
+    return match.group(1) if match else "192.168.122.1"
+
+
+def random_mac() -> str:
+    return "52:54:00:%02x:%02x:%02x" % tuple(secrets.token_bytes(3))
+
+
+def choose_gpu(args: argparse.Namespace, prompter: Prompter) -> dict[str, str]:
+    if args.guest_gpu:
+        return pci_info(args.guest_gpu, args.guest_gpu_id)
+
+    gpus = discover_gpus()
+    if not gpus:
+        bdf = prompter.ask("Guest GPU PCI address (for example 0000:03:00.0)")
+        info = pci_info(bdf, args.guest_gpu_id)
+        if not info["id"]:
+            info["id"] = prompter.ask("Guest GPU vendor:device ID (for example 10de:2484)")
+        return info
+
+    default_index = 0
+    for index, gpu in enumerate(gpus):
+        if gpu.get("boot_vga") != "1":
+            default_index = index
+            break
+
+    chosen = prompter.choose(
+        "Detected display adapters. Choose the GPU that Windows will own:",
+        [format_pci_option(gpu) for gpu in gpus],
+        default_index=default_index,
+    )
+    assert chosen is not None
+    info = gpus[chosen]
+    if not info["id"]:
+        info["id"] = prompter.ask("Guest GPU vendor:device ID (for example 10de:2484)")
+    return info
+
+
+def choose_audio(
+    args: argparse.Namespace,
+    prompter: Prompter,
+    gpu: dict[str, str],
+) -> dict[str, str] | None:
+    if args.guest_audio.lower() == "none":
+        return None
+    if args.guest_audio:
+        info = pci_info(args.guest_audio, args.guest_audio_id)
+        if not info["id"]:
+            info["id"] = prompter.ask("Guest GPU audio vendor:device ID")
+        return info
+
+    candidates = same_slot_audio_candidates(gpu["bdf"])
+    if not candidates:
+        bdf = prompter.ask(
+            "GPU audio PCI address",
+            default="",
+            required=False,
+        )
+        if not bdf:
+            return None
+        info = pci_info(bdf, args.guest_audio_id)
+        if not info["id"]:
+            info["id"] = prompter.ask("Guest GPU audio vendor:device ID")
+        return info
+
+    chosen = prompter.choose(
+        "Detected likely GPU audio functions. Choose one to pass through too:",
+        [format_pci_option(item) for item in candidates],
+        default_index=0,
+        allow_none=True,
+    )
+    return candidates[chosen] if chosen is not None else None
+
+
+def additional_pci_devices(prompter: Prompter) -> list[dict[str, str]]:
+    value = prompter.ask(
+        "Additional PCI functions to pass through (comma-separated BDFs)",
+        default="",
+        required=False,
+    )
+    devices: list[dict[str, str]] = []
+    for raw in [part.strip() for part in value.split(",") if part.strip()]:
+        info = pci_info(raw)
+        if not info["id"]:
+            info["id"] = prompter.ask(f"vendor:device ID for {info['bdf']}")
+        devices.append(info)
+    return devices
+
+
+def vfio_softdeps(devices: list[dict[str, str]]) -> list[str]:
+    vendors = {device["id"].split(":", 1)[0].lower() for device in devices if device.get("id")}
+    modules: list[str] = []
+    if "1002" in vendors:
+        modules.extend(["amdgpu", "radeon"])
+    if "10de" in vendors:
+        modules.extend(["nvidia", "nvidia_drm", "nvidia_modeset", "nvidiafb", "nouveau"])
+    if "8086" in vendors:
+        modules.extend(["i915", "xe"])
+    modules.append("snd_hda_intel")
+    return unique_ordered(modules)
+
+
+def pci_address_xml(bdf: str) -> str:
+    domain, bus, slot_func = bdf.split(":")
+    slot, function = slot_func.split(".")
+    return (
+        f"domain='0x{domain}' bus='0x{bus}' "
+        f"slot='0x{slot}' function='0x{function}'"
+    )
+
+
+def indent_block(block: str, spaces: int = 4) -> str:
+    prefix = " " * spaces
+    return "\n".join(prefix + line if line else line for line in block.splitlines())
+
+
+def cdrom_xml(windows_iso: str, virtio_iso: str) -> str:
+    sections: list[str] = []
+    for target, path in [("sda", windows_iso), ("sdb", virtio_iso)]:
+        if not path:
+            continue
+        sections.append(
+            textwrap.dedent(
+                f"""
+                <disk type='file' device='cdrom'>
+                  <driver name='qemu' type='raw'/>
+                  <source file='{xml_escape(path)}'/>
+                  <target dev='{target}' bus='sata'/>
+                  <readonly/>
+                </disk>
+                """
+            ).strip()
+        )
+    return indent_block("\n".join(sections), 4) if sections else ""
+
+
+def display_xml(with_display: bool) -> str:
+    if with_display:
+        return indent_block(
+            textwrap.dedent(
+                """
+                <graphics type='spice' autoport='yes'>
+                  <listen type='address'/>
+                </graphics>
+                <video>
+                  <model type='qxl' ram='65536' vram='65536' vgamem='16384' heads='1' primary='yes'/>
+                </video>
+                """
+            ).strip(),
+            4,
+        )
+    return indent_block(
+        """<video>
+  <model type='none'/>
+</video>""",
+        4,
+    )
+
+
+def hostdev_xml(devices: list[dict[str, str]]) -> str:
+    sections = []
+    for device in devices:
+        sections.append(
+            textwrap.dedent(
+                f"""
+                <hostdev mode='subsystem' type='pci' managed='yes'>
+                  <source>
+                    <address {pci_address_xml(device['bdf'])}/>
+                  </source>
+                </hostdev>
+                """
+            ).strip()
+        )
+    return indent_block("\n".join(sections), 4)
+
+
+def render_domain_xml(repo_root: Path, values: dict[str, str], with_display: bool) -> str:
+    template = (repo_root / "templates" / "domain.xml.in").read_text()
+    replacements = {
+        "VM_NAME": xml_escape(values["vm_name"]),
+        "VM_UUID": xml_escape(values["vm_uuid"]),
+        "MEMORY_MIB": str(values["memory_mib"]),
+        "VCPUS": str(values["vcpus"]),
+        "CPU_CORES": str(values["cpu_cores"]),
+        "CPU_THREADS": str(values["cpu_threads"]),
+        "MACHINE_TYPE": xml_escape(values["machine_type"]),
+        "OVMF_CODE": xml_escape(values["ovmf_code"]),
+        "OVMF_VARS": xml_escape(values["ovmf_vars"]),
+        "QEMU_EMULATOR": xml_escape(values["qemu_emulator"]),
+        "DISK_PATH": xml_escape(values["disk_path"]),
+        "MAC_ADDRESS": xml_escape(values["mac_address"]),
+        "NETWORK_NAME": xml_escape(values["network"]),
+        "CDROM_DEVICES": cdrom_xml(values["windows_iso"], values["virtio_iso"]),
+        "DISPLAY_DEVICES": display_xml(with_display),
+        "HOSTDEV_DEVICES": hostdev_xml(values["pci_devices"]),
+    }
+    for key, value in replacements.items():
+        template = template.replace("{{" + key + "}}", value)
+    return template
+
+
+def write_vfio_conf(path: Path, devices: list[dict[str, str]]) -> None:
+    ids = ",".join(device["id"] for device in devices if device.get("id"))
+    softdeps = vfio_softdeps(devices)
+    lines = [
+        "# Generated by scripts/configure-winfusionwm.",
+        "# Review before installing as /etc/modprobe.d/vfio.conf.",
+        f"options vfio-pci ids={ids} disable_idle_d3=1",
+        "",
+        "# Ask likely host drivers to wait until vfio-pci has had first claim.",
+    ]
+    lines.extend(f"softdep {module} pre: vfio-pci" for module in softdeps)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def write_modules_load(path: Path) -> None:
+    path.write_text("vfio\nvfio_pci\nvfio_iommu_type1\n")
+
+
+def bash_env_lines(values: dict[str, object]) -> str:
+    lines = ["# Generated by scripts/configure-winfusionwm."]
+    for key, value in values.items():
+        lines.append(f"{key}={shell_quote(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_lsusb() -> list[dict[str, str]]:
+    devices = []
+    for line in run(["lsusb"]).splitlines():
+        match = re.search(r"ID\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\s*(.*)$", line)
+        if not match:
+            continue
+        devices.append(
+            {
+                "vendor": match.group(1).lower(),
+                "product": match.group(2).lower(),
+                "desc": match.group(3).strip() or line,
+                "line": line,
+            }
+        )
+    return devices
+
+
+def suggested_input_label(desc: str, used: set[str]) -> str:
+    lower = desc.lower()
+    base = "input"
+    if "keyboard" in lower or "kbd" in lower:
+        base = "keyboard"
+    elif "mouse" in lower or "trackball" in lower:
+        base = "mouse"
+    elif "touchpad" in lower:
+        base = "touchpad"
+    label = base
+    suffix = 2
+    while label in used:
+        label = f"{base}{suffix}"
+        suffix += 1
+    return label
+
+
+def choose_input_devices(args: argparse.Namespace, prompter: Prompter) -> list[dict[str, str]]:
+    if args.skip_input:
+        return []
+    if not args.configure_input and not prompter.yes_no(
+        "Configure a live USB keyboard/mouse switch for this VM?", default=False
+    ):
+        return []
+
+    usb_devices = parse_lsusb()
+    selected: list[dict[str, str]] = []
+    used_labels: set[str] = set()
+
+    while True:
+        if usb_devices:
+            print("Detected USB devices:")
+            for index, device in enumerate(usb_devices, start=1):
+                print(f"  {index}. {device['vendor']}:{device['product']}  {device['desc']}")
+        raw = prompter.ask(
+            "USB device to switch (number or VVVV:PPPP)",
+            default="",
+            required=False,
+        )
+        if not raw:
+            break
+        candidate: dict[str, str]
+        if raw.isdigit() and usb_devices and 1 <= int(raw) <= len(usb_devices):
+            candidate = usb_devices[int(raw) - 1]
+        else:
+            match = USB_ID_RE.match(raw)
+            if not match:
+                print("  enter a listed number or a USB ID like 046d:c31c", file=sys.stderr)
+                continue
+            candidate = {"vendor": match.group(1).lower(), "product": match.group(2).lower(), "desc": "", "line": ""}
+        default_label = suggested_input_label(candidate.get("desc", ""), used_labels)
+        label = prompter.ask("Short label for this device", default=default_label)
+        label = re.sub(r"[^A-Za-z0-9_.-]+", "-", label.strip()) or default_label
+        used_labels.add(label)
+        desc = prompter.ask("Human-readable description", default=candidate.get("desc") or label)
+        selected.append(
+            {
+                "label": label,
+                "vendor": "0x" + candidate["vendor"],
+                "product": "0x" + candidate["product"],
+                "desc": desc,
+            }
+        )
+    return selected
+
+
+def input_orders(devices: list[dict[str, str]]) -> tuple[list[str], list[str]]:
+    def keyboardish(device: dict[str, str]) -> bool:
+        text = (device["label"] + " " + device["desc"]).lower()
+        return "keyboard" in text or "kbd" in text
+
+    keyboards = [device["label"] for device in devices if keyboardish(device)]
+    others = [device["label"] for device in devices if not keyboardish(device)]
+    return others + keyboards, keyboards + others
+
+
+def write_input_config(
+    path: Path,
+    vm_name: str,
+    libvirt_uri: str,
+    host_label: str,
+    return_cmd: str,
+    helper_path: Path,
+    devices: list[dict[str, str]],
+) -> None:
+    attach_order, detach_order = input_orders(devices)
+    lines = [
+        "# Generated by scripts/configure-winfusionwm.",
+        f"VM_NAME={shell_quote(vm_name)}",
+        f"LIBVIRT_URI={shell_quote(libvirt_uri)}",
+        f"HOST_LABEL={shell_quote(host_label)}",
+        f"RETURN_FROM_WINDOWS_CMD={shell_quote(return_cmd)}",
+        f"WINDOWS_HELPER_PATH={shell_quote(helper_path)}",
+        "declare -a INPUT_DEVICES=(",
+    ]
+    for device in devices:
+        spec = f"{device['label']}|{device['vendor']}|{device['product']}|{device['desc']}"
+        lines.append(f"  {shell_quote(spec)}")
+    lines.append(")")
+    lines.append("declare -a ATTACH_ORDER=(")
+    lines.extend(f"  {shell_quote(label)}" for label in attach_order)
+    lines.append(")")
+    lines.append("declare -a DETACH_ORDER=(")
+    lines.extend(f"  {shell_quote(label)}" for label in detach_order)
+    lines.append(")")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def write_windows_helpers(
+    output_dir: Path,
+    target: str,
+    host_action_cmds: dict[str, str],
+    installer_source: Path,
+) -> None:
+    windows_dir = output_dir / "windows"
+    windows_dir.mkdir(parents=True, exist_ok=True)
+
+    return_cmd = host_action_cmds["host"]
+    toggle_cmd = host_action_cmds["toggle"]
+
+    (windows_dir / "return-input-to-host.cmd").write_text(
+        textwrap.dedent(
+            f"""
+            @echo off
+            REM Generated by scripts/configure-winfusionwm.
+            REM Run this inside the Windows VM to return live-passed USB input to Linux.
+            C:\\Windows\\System32\\OpenSSH\\ssh.exe -o BatchMode=yes {target} {cmd_quote(return_cmd)}
+            if errorlevel 1 pause
+            """
+        ).lstrip()
+    )
+
+    (windows_dir / "toggle-input.cmd").write_text(
+        textwrap.dedent(
+            f"""
+            @echo off
+            REM Generated by scripts/configure-winfusionwm.
+            C:\\Windows\\System32\\OpenSSH\\ssh.exe -o BatchMode=yes {target} {cmd_quote(toggle_cmd)}
+            if errorlevel 1 pause
+            """
+        ).lstrip()
+    )
+
+    (windows_dir / "toggle-input.ps1").write_text(
+        textwrap.dedent(
+            f"""
+            $ErrorActionPreference = 'Stop'
+            & 'C:\\Windows\\System32\\OpenSSH\\ssh.exe' '-o' 'BatchMode=yes' {ps_single_quote(target)} {ps_single_quote(toggle_cmd)}
+            """
+        ).lstrip()
+    )
+
+    ahk_run = f'"C:\\Windows\\System32\\OpenSSH\\ssh.exe" -o BatchMode=yes {target} "{toggle_cmd}"'
+    (windows_dir / "toggle-input.ahk").write_text(
+        textwrap.dedent(
+            f"""
+            #Requires AutoHotkey v2.0
+
+            ; Generated by scripts/configure-winfusionwm.
+            ; Win+Shift+I toggles configured USB input between Windows and Linux.
+            #+i:: Run {ahk_single_quote(ahk_run)},, "Hide"
+            """
+        ).lstrip()
+    )
+
+    if installer_source.exists():
+        (windows_dir / installer_source.name).write_text(installer_source.read_text())
+
+    (windows_dir / "README.md").write_text(
+        textwrap.dedent(
+            f"""
+            # Generated Windows input helpers
+
+            These files were generated for SSH target `{target}`.
+
+            - Run `return-input-to-host.cmd` inside Windows to return live-passed USB input to Linux.
+            - Run `toggle-input.cmd` or `toggle-input.ps1` to toggle.
+            - If AutoHotkey v2 is installed, run this from PowerShell to install the Win+Shift+I hotkey:
+
+              ```powershell
+              .\\install-toggle-input-startup.ps1 -ScriptPath .\\toggle-input.ahk
+              ```
+            """
+        ).lstrip()
+    )
+
+
+def write_generated_runbook(output_dir: Path, values: dict[str, object]) -> None:
+    vm_name = values["vm_name"]
+    passthrough = "\n".join(
+        f"- `{device['bdf']}` `{device.get('id', '')}` {device.get('desc', '')}" for device in values["pci_devices"]
+    )
+    input_section = ""
+    if values.get("input_config"):
+        input_section = textwrap.dedent(
+            f"""
+            ## Live USB input switch
+
+            ```bash
+            {values['repo_input_switch']} --config {values['input_config']} status
+            {values['repo_input_switch']} --config {values['input_config']} vm
+            {values['repo_input_switch']} --config {values['input_config']} host
+            ```
+
+            Copy the generated files in `{values['windows_helpers']}` into the Windows VM if you want
+            a Windows-side return/toggle command.
+            """
+        )
+
+    (output_dir / "RUNBOOK.md").write_text(
+        textwrap.dedent(
+            f"""
+            # Generated runbook for {vm_name}
+
+            Generated by `scripts/configure-winfusionwm`. Review every generated file before applying it.
+
+            ## Generated files
+
+            - `answers.env` — values consumed by the generic apply script.
+            - `{vm_name}.xml` — libvirt domain with the passthrough GPU and no emulated display.
+            - `{vm_name}-with-display.xml` — same VM with temporary SPICE/QXL fallback display.
+            - `vfio.conf` — install as `/etc/modprobe.d/vfio.conf`.
+            - `modules-load-vfio.conf` — install as `/etc/modules-load.d/vfio.conf`.
+
+            ## Passthrough PCI devices
+
+            {passthrough}
+
+            ## Apply host configuration
+
+            From the repository root:
+
+            ```bash
+            sudo scripts/apply-host-config {output_dir}
+            ```
+
+            The apply script backs up existing host files, installs the generated VFIO snippets,
+            defines `{vm_name}.xml` in the system libvirt instance, and regenerates initramfs.
+            Reboot the Linux host after applying, then verify each passthrough PCI function uses
+            `vfio-pci` before starting the VM.
+
+            ## Daily VM commands
+
+            ```bash
+            virsh -c {values['libvirt_uri']} start {vm_name}
+            virsh -c {values['libvirt_uri']} shutdown {vm_name}
+            virsh -c {values['libvirt_uri']} list --all
+            ```
+
+            Avoid forced poweroff (`virsh destroy`) unless a host reboot is acceptable.
+            {input_section}
+            """
+        ).lstrip()
+    )
+
+
+def main() -> int:
+    args = parse_args()
+    prompter = Prompter(args.non_interactive)
+    repo_root = Path(__file__).resolve().parents[1]
+
+    vm_name = prompter.ask("VM name", default=args.vm_name)
+    libvirt_uri = prompter.ask("libvirt URI", default=args.libvirt_uri)
+    output_dir = Path(
+        prompter.ask(
+            "Output directory for generated host-specific files",
+            default=args.output_dir or str(Path.home() / ".config" / "winfusionwm" / vm_name),
+        )
+    ).expanduser().resolve()
+
+    gpu = choose_gpu(args, prompter)
+    audio = choose_audio(args, prompter, gpu)
+    pci_devices = [gpu] + ([audio] if audio else []) + additional_pci_devices(prompter)
+    pci_devices = list({device["bdf"]: device for device in pci_devices}.values())
+    for device in pci_devices:
+        if not device.get("id"):
+            device["id"] = prompter.ask(f"vendor:device ID for {device['bdf']}")
+
+    memory_mib = args.memory_mib or int(prompter.ask("VM memory MiB", default=str(default_memory_mib())))
+    vcpus = args.vcpus or int(prompter.ask("VM vCPU count", default=str(default_vcpus())))
+    cpu_threads = 1
+    cpu_cores = max(1, vcpus // cpu_threads)
+
+    default_disk = str(Path.home() / "VMs" / f"{vm_name}.qcow2")
+    disk_path = prompter.ask("VM disk image path", default=args.disk_path or default_disk)
+    disk_size = prompter.ask("Disk size to create if missing", default=args.disk_size)
+
+    if args.windows_iso is None:
+        windows_iso_default = discover_iso(["~/Downloads/*Win*11*.iso", "~/Downloads/*Windows*11*.iso"])
+        windows_iso = prompter.ask("Windows installer ISO", default=windows_iso_default, required=False)
+    else:
+        windows_iso = args.windows_iso
+
+    if args.virtio_iso is None:
+        virtio_iso_default = discover_iso(
+            ["~/Downloads/virtio-win*.iso", "/var/lib/libvirt/images/virtio-win*.iso", "/usr/share/virtio-win/virtio-win.iso"]
+        )
+        virtio_iso = prompter.ask("virtio-win ISO", default=virtio_iso_default, required=False)
+    else:
+        virtio_iso = args.virtio_iso
+
+    ovmf_code = prompter.ask("OVMF code pflash path", default=args.ovmf_code or discover_ovmf_code())
+    ovmf_vars = prompter.ask("OVMF vars template path", default=args.ovmf_vars or discover_ovmf_vars())
+    machine_type = prompter.ask("QEMU machine type", default=args.machine_type)
+    qemu_emulator = prompter.ask("QEMU emulator path", default=shutil.which("qemu-system-x86_64") or "/usr/bin/qemu-system-x86_64")
+    network = prompter.ask("libvirt network name", default=args.network or discover_network(libvirt_uri))
+
+    host_label = prompter.ask("Linux host label for messages", default="Linux host")
+    input_devices = choose_input_devices(args, prompter)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    windows_helpers = output_dir / "windows"
+    input_config = output_dir / "input-switch.env" if input_devices else None
+
+    repo_input_switch = (repo_root / "scripts" / "win11-input-switch").resolve()
+    host_action_cmds: dict[str, str] = {}
+    if input_devices and input_config:
+        default_gateway = discover_gateway(libvirt_uri, network)
+        default_host_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "linux-user"
+        ssh_target = prompter.ask(
+            "SSH target Windows should use to reach this Linux host",
+            default=f"{default_host_user}@{default_gateway}",
+        )
+        host_action_cmds = {
+            action: f"{shell_quote(repo_input_switch)} --config {shell_quote(input_config)} {action}"
+            for action in ["host", "toggle", "vm", "status"]
+        }
+        return_cmd = f"ssh {shell_quote(ssh_target)} {shell_quote(host_action_cmds['host'])}"
+        write_input_config(
+            input_config,
+            vm_name,
+            libvirt_uri,
+            host_label,
+            return_cmd,
+            windows_helpers / "return-input-to-host.cmd",
+            input_devices,
+        )
+        write_windows_helpers(
+            output_dir,
+            ssh_target,
+            host_action_cmds,
+            repo_root / "windows" / "install-toggle-input-startup.ps1",
+        )
+
+    values: dict[str, object] = {
+        "vm_name": vm_name,
+        "vm_uuid": str(uuid.uuid4()),
+        "memory_mib": memory_mib,
+        "vcpus": vcpus,
+        "cpu_cores": cpu_cores,
+        "cpu_threads": cpu_threads,
+        "machine_type": machine_type,
+        "ovmf_code": ovmf_code,
+        "ovmf_vars": ovmf_vars,
+        "qemu_emulator": qemu_emulator,
+        "disk_path": disk_path,
+        "disk_size": disk_size,
+        "windows_iso": windows_iso,
+        "virtio_iso": virtio_iso,
+        "mac_address": random_mac(),
+        "network": network,
+        "pci_devices": pci_devices,
+        "libvirt_uri": libvirt_uri,
+        "repo_input_switch": repo_input_switch,
+        "input_config": input_config or "",
+        "windows_helpers": windows_helpers if input_devices else "",
+    }
+
+    domain_xml = output_dir / f"{vm_name}.xml"
+    domain_with_display_xml = output_dir / f"{vm_name}-with-display.xml"
+    domain_xml.write_text(render_domain_xml(repo_root, values, with_display=False))
+    domain_with_display_xml.write_text(render_domain_xml(repo_root, values, with_display=True))
+
+    vfio_conf = output_dir / "vfio.conf"
+    modules_load = output_dir / "modules-load-vfio.conf"
+    write_vfio_conf(vfio_conf, pci_devices)
+    write_modules_load(modules_load)
+
+    answers = {
+        "VM_NAME": vm_name,
+        "LIBVIRT_URI": libvirt_uri,
+        "DOMAIN_XML": domain_xml,
+        "DOMAIN_XML_WITH_DISPLAY": domain_with_display_xml,
+        "VFIO_CONF": vfio_conf,
+        "MODULES_LOAD_CONF": modules_load,
+        "VM_DISK_PATH": disk_path,
+        "VM_DISK_SIZE": disk_size,
+        "PASSTHROUGH_PCI_DEVICES": " ".join(device["bdf"] for device in pci_devices),
+        "PASSTHROUGH_PCI_IDS": ",".join(device["id"] for device in pci_devices),
+    }
+    if input_config:
+        answers["INPUT_SWITCH_CONFIG"] = input_config
+    (output_dir / "answers.env").write_text(bash_env_lines(answers))
+
+    write_generated_runbook(output_dir, values)
+
+    print("\nGenerated host-specific VM configuration:")
+    print(f"  {output_dir}")
+    print("\nReview RUNBOOK.md and generated files, then apply from the repo root with:")
+    print(f"  sudo scripts/apply-host-config {shell_quote(output_dir)}")
+    print("\nAfter applying, reboot the Linux host and verify the passthrough PCI devices bind to vfio-pci.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
