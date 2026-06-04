@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Render the Twitter/X image cards used by docs/twitter-article.md."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+REPO = Path(__file__).resolve().parents[1]
+OUT = REPO / "docs" / "twitter-images"
+W, H = 1600, 900
+
+COLORS = {
+    "bg": "#070b16",
+    "panel": "#111827",
+    "panel2": "#0f172a",
+    "line": "#243044",
+    "text": "#e5edf8",
+    "muted": "#9aa8bd",
+    "faint": "#66758f",
+    "cyan": "#67e8f9",
+    "violet": "#a78bfa",
+    "green": "#86efac",
+    "yellow": "#facc15",
+    "red": "#fb7185",
+}
+
+FONT_DIRS = [
+    Path("/usr/share/fonts/truetype/dejavu"),
+    Path("/usr/share/fonts/truetype/noto"),
+    Path("/usr/share/fonts/opentype/noto"),
+]
+
+
+def font_path(name: str) -> str:
+    for directory in FONT_DIRS:
+        candidate = directory / name
+        if candidate.exists():
+            return str(candidate)
+    raise FileNotFoundError(name)
+
+
+def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    return ImageFont.truetype(font_path(name), size)
+
+
+def mono(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    name = "DejaVuSansMono-Bold.ttf" if bold else "DejaVuSansMono.ttf"
+    return ImageFont.truetype(font_path(name), size)
+
+
+def rgba(hex_color: str, alpha: int) -> tuple[int, int, int, int]:
+    value = hex_color.lstrip("#")
+    return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4)) + (alpha,)
+
+
+def base_card() -> tuple[Image.Image, ImageDraw.ImageDraw]:
+    img = Image.new("RGB", (W, H), COLORS["bg"])
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((-260, -300, 760, 620), fill=rgba(COLORS["cyan"], 48))
+    gd.ellipse((920, -240, 1940, 620), fill=rgba(COLORS["violet"], 44))
+    gd.ellipse((420, 530, 1260, 1120), fill=rgba(COLORS["green"], 20))
+    glow = glow.filter(ImageFilter.GaussianBlur(90))
+    img = Image.alpha_composite(img.convert("RGBA"), glow)
+
+    grid = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(grid)
+    for x in range(0, W, 48):
+        gd.line((x, 0, x, H), fill=(255, 255, 255, 10), width=1)
+    for y in range(0, H, 48):
+        gd.line((0, y, W, y), fill=(255, 255, 255, 10), width=1)
+    img = Image.alpha_composite(img, grid).convert("RGB")
+    return img, ImageDraw.Draw(img)
+
+
+def draw_panel(draw: ImageDraw.ImageDraw, xy: tuple[int, int, int, int], *, outline: str = COLORS["line"], fill: str = COLORS["panel"], width: int = 3) -> None:
+    draw.rounded_rectangle(xy, radius=34, fill=fill, outline=outline, width=width)
+
+
+def draw_pill(draw: ImageDraw.ImageDraw, xy: tuple[int, int, int, int], text: str, *, fill: str, text_fill: str = "#06111d") -> None:
+    draw.rounded_rectangle(xy, radius=(xy[3] - xy[1]) // 2, fill=fill)
+    f = font(30, bold=True)
+    bbox = draw.textbbox((0, 0), text, font=f)
+    draw.text((xy[0] + (xy[2] - xy[0] - (bbox[2] - bbox[0])) / 2, xy[1] + (xy[3] - xy[1] - (bbox[3] - bbox[1])) / 2 - 2), text, font=f, fill=text_fill)
+
+
+def wrap_lines(draw: ImageDraw.ImageDraw, text: str, fnt: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        words = paragraph.split()
+        if not words:
+            lines.append("")
+            continue
+        line = words[0]
+        for word in words[1:]:
+            test = f"{line} {word}"
+            if draw.textlength(test, font=fnt) <= max_width:
+                line = test
+            else:
+                lines.append(line)
+                line = word
+        lines.append(line)
+    return lines
+
+
+def draw_wrapped(draw: ImageDraw.ImageDraw, xy: tuple[int, int], text: str, fnt: ImageFont.FreeTypeFont, *, fill: str, max_width: int, leading: int = 10) -> int:
+    x, y = xy
+    for line in wrap_lines(draw, text, fnt, max_width):
+        if line:
+            draw.text((x, y), line, font=fnt, fill=fill)
+        y += fnt.size + leading
+    return y
+
+
+def header(draw: ImageDraw.ImageDraw, title: str, kicker: str) -> None:
+    draw_pill(draw, (90, 70, 400, 122), kicker.upper(), fill=COLORS["cyan"])
+    draw.text((90, 150), title, font=font(76, bold=True), fill=COLORS["text"])
+
+
+def arrow(draw: ImageDraw.ImageDraw, start: tuple[int, int], end: tuple[int, int], color: str) -> None:
+    draw.line((*start, *end), fill=color, width=6)
+    x1, y1 = end
+    if abs(end[0] - start[0]) > abs(end[1] - start[1]):
+        direction = 1 if end[0] > start[0] else -1
+        points = [(x1, y1), (x1 - 22 * direction, y1 - 14), (x1 - 22 * direction, y1 + 14)]
+    else:
+        direction = 1 if end[1] > start[1] else -1
+        points = [(x1, y1), (x1 - 14, y1 - 22 * direction), (x1 + 14, y1 - 22 * direction)]
+    draw.polygon(points, fill=color)
+
+
+def architecture() -> None:
+    img, draw = base_card()
+    header(draw, "Autodesk Fusion on Linux", "VM + GPU")
+    draw.text((90, 240), "Linux stays the desktop. Windows gets the Fusion GPU.", font=font(38), fill=COLORS["muted"])
+
+    left_vm = (110, 350, 630, 510)
+    left_gpu = (110, 610, 630, 760)
+    right_vm = (970, 350, 1490, 510)
+    right_gpu = (970, 610, 1490, 760)
+    center = (690, 435, 910, 655)
+
+    draw_panel(draw, left_vm, outline=COLORS["cyan"])
+    draw.text((145, 382), "Linux host", font=font(46, bold=True), fill=COLORS["text"])
+    draw.text((145, 445), "editor / browser / shell", font=font(30), fill=COLORS["muted"])
+    draw_panel(draw, left_gpu, outline=COLORS["cyan"], fill=COLORS["panel2"])
+    draw.text((145, 640), "Host display adapter", font=font(38, bold=True), fill=COLORS["text"])
+    draw.text((145, 700), "iGPU or GPU #1 -> Linux monitor", font=font(28), fill=COLORS["muted"])
+
+    draw_panel(draw, right_vm, outline=COLORS["violet"])
+    draw.text((1005, 382), "Windows 11 VM", font=font(46, bold=True), fill=COLORS["text"])
+    draw.text((1005, 445), "Autodesk Fusion", font=font(30), fill=COLORS["muted"])
+    draw_panel(draw, right_gpu, outline=COLORS["violet"], fill=COLORS["panel2"])
+    draw.text((1005, 640), "Passed-through GPU", font=font(38, bold=True), fill=COLORS["text"])
+    draw.text((1005, 700), "GPU #2 + audio -> monitor", font=font(28), fill=COLORS["muted"])
+
+    draw.rounded_rectangle(center, radius=36, fill="#0b1221", outline=COLORS["line"], width=3)
+    draw.text((727, 490), "KVM", font=font(46, bold=True), fill=COLORS["text"])
+    draw.text((727, 550), "libvirt + VFIO", font=font(28), fill=COLORS["muted"])
+
+    arrow(draw, (370, 510), (370, 610), COLORS["cyan"])
+    arrow(draw, (1230, 510), (1230, 610), COLORS["violet"])
+    arrow(draw, (910, 545), (970, 545), COLORS["violet"])
+    arrow(draw, (690, 545), (630, 545), COLORS["cyan"])
+
+    draw_pill(draw, (350, 800, 1250, 858), "Not Wine. Not RDP. Real Windows GPU driver.", fill=COLORS["green"])
+    img.save(OUT / "01-architecture.png")
+
+
+def topology() -> None:
+    img, draw = base_card()
+    header(draw, "Hardware topology", "Start here")
+    draw.text((90, 240), "The setup is easy only when Linux and Windows do not fight over one GPU.", font=font(36), fill=COLORS["muted"])
+
+    cards = [
+        ((90, 340, 500, 735), COLORS["green"], "BEST", "iGPU + dGPU", "Linux: motherboard HDMI/DP. Windows: discrete GPU."),
+        ((550, 340, 960, 735), COLORS["cyan"], "GOOD", "Two dGPUs", "Linux gets one card. Windows gets one card."),
+        ((1010, 340, 1510, 735), COLORS["yellow"], "HARD MODE", "One GPU total", "Possible, but fragile. Do not make this your first build."),
+    ]
+    for xy, color, label, title, body in cards:
+        draw_panel(draw, xy, outline=color)
+        label_width = 250 if len(label) > 4 else 186
+        draw_pill(draw, (xy[0] + 34, xy[1] + 34, xy[0] + 34 + label_width, xy[1] + 86), label, fill=color)
+        draw_wrapped(draw, (xy[0] + 34, xy[1] + 130), title, font(50, bold=True), fill=COLORS["text"], max_width=xy[2] - xy[0] - 68, leading=8)
+        draw_wrapped(draw, (xy[0] + 34, xy[1] + 250), body, font(30), fill=COLORS["muted"], max_width=xy[2] - xy[0] - 68, leading=10)
+
+    draw.text((90, 805), "Motherboard HDMI only works if the CPU/chipset actually has an iGPU.", font=font(30), fill=COLORS["faint"])
+    img.save(OUT / "02-hardware-topology.png")
+
+
+def build_flow() -> None:
+    img, draw = base_card()
+    header(draw, "Build flow", "Checklist")
+    draw.text((90, 240), "Keep the VM boring: Q35, OVMF, TPM 2.0, virtio, then the real GPU driver.", font=font(36), fill=COLORS["muted"])
+
+    steps = [
+        ("1", "BIOS", "Enable VT-d/IOMMU. Set Linux GPU as primary."),
+        ("2", "Host", "Install KVM, libvirt, OVMF, swtpm, virtio."),
+        ("3", "Inventory", "Find GPU IDs and safe IOMMU group."),
+        ("4", "VFIO", "Bind guest GPU + HDMI audio to vfio-pci."),
+        ("5", "Windows", "Install Windows 11 with virtio disk/network."),
+        ("6", "Fusion", "Install vendor GPU driver. Remove temp display."),
+    ]
+    positions = [(90, 340), (560, 340), (1030, 340), (90, 590), (560, 590), (1030, 590)]
+    for i, ((num, title, body), (x, y)) in enumerate(zip(steps, positions)):
+        xy = (x, y, x + 380, y + 175)
+        color = [COLORS["cyan"], COLORS["violet"], COLORS["green"], COLORS["cyan"], COLORS["violet"], COLORS["green"]][i]
+        draw_panel(draw, xy, outline=color, fill=COLORS["panel2"])
+        draw.ellipse((x + 28, y + 28, x + 82, y + 82), fill=color)
+        draw.text((x + 46, y + 37), num, font=font(30, bold=True), fill="#06111d")
+        draw.text((x + 104, y + 28), title, font=font(36, bold=True), fill=COLORS["text"])
+        draw_wrapped(draw, (x + 34, y + 94), body, font(24), fill=COLORS["muted"], max_width=310, leading=8)
+
+    draw.text((90, 815), "Use a temporary SPICE/QXL display only until the passed-through GPU driver works.", font=font(30), fill=COLORS["faint"])
+    img.save(OUT / "03-build-flow.png")
+
+
+def operations() -> None:
+    img, draw = base_card()
+    header(draw, "Daily operating rules", "Do not skip")
+    draw.text((90, 240), "The build is not done until you can recover input and shut down cleanly.", font=font(36), fill=COLORS["muted"])
+
+    left = (100, 340, 760, 730)
+    right = (840, 340, 1500, 730)
+    draw_panel(draw, left, outline=COLORS["cyan"])
+    draw_panel(draw, right, outline=COLORS["red"])
+
+    draw.text((145, 390), "Input return path", font=font(50, bold=True), fill=COLORS["text"])
+    draw_wrapped(
+        draw,
+        (145, 485),
+        "Use a USB switch, second keyboard/mouse, or live USB passthrough. Do not persist your only input devices into the VM.",
+        font(34),
+        fill=COLORS["muted"],
+        max_width=560,
+        leading=14,
+    )
+
+    draw.text((885, 390), "Graceful shutdown", font=font(50, bold=True), fill=COLORS["text"])
+    draw_wrapped(
+        draw,
+        (885, 485),
+        "Prefer virsh shutdown or the Windows Start menu. Avoid forced poweroff; some passthrough GPUs wedge until host reboot.",
+        font(34),
+        fill=COLORS["muted"],
+        max_width=560,
+        leading=14,
+    )
+
+    draw_pill(draw, (260, 800, 1340, 858), "Full post: commands, XML, drivers, and troubleshooting", fill=COLORS["violet"], text_fill="#11091d")
+    img.save(OUT / "04-operations.png")
+
+
+def main() -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    architecture()
+    topology()
+    build_flow()
+    operations()
+    print(f"wrote {OUT}")
+
+
+if __name__ == "__main__":
+    main()

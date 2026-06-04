@@ -1,286 +1,112 @@
-# Autodesk Fusion on Linux: Windows VM + GPU Passthrough
+# Twitter/X draft: Autodesk Fusion on Linux
 
-Linux host. Windows 11 guest. Real GPU. No dual boot.
+Full blog post: https://svankina.github.io/win11fusionvm/fusion-windows-vm.html
 
-The setup is not Wine/RDP. Fusion runs inside Windows with the vendor GPU driver.
+Browser preview: [`docs/twitter-preview.html`](twitter-preview.html)
 
-## The architecture
+Use the PNGs in [`docs/twitter-images/`](twitter-images/) as tweet attachments. The first post can stand alone; the replies are optional if you want a short thread.
 
-```text
-                 +----------------------+
-                 |      Linux host      |
-                 | desktop/editor/etc.  |
-                 +----------+-----------+
-                            | owns
-                            v
-                 +----------------------+
-                 | iGPU or host-only GPU|---> Linux monitor
-                 +----------------------+
+---
 
-                 +----------------------+
-                 |    Windows 11 VM     |
-                 |   Autodesk Fusion    |
-                 +----------+-----------+
-                            | owns through VFIO
-                            v
-                 +----------------------+
-                 | discrete GPU + audio |---> Fusion monitor
-                 +----------------------+
-```
+## Single-post version
 
-Best hardware:
+Attach all four images:
+
+1. [`01-architecture.png`](twitter-images/01-architecture.png)
+2. [`02-hardware-topology.png`](twitter-images/02-hardware-topology.png)
+3. [`03-build-flow.png`](twitter-images/03-build-flow.png)
+4. [`04-operations.png`](twitter-images/04-operations.png)
 
 ```text
-iGPU + dGPU          Linux uses motherboard HDMI/DP. Windows gets dGPU.
-Two dGPUs            Linux gets one. Windows gets one.
-One GPU total        Avoid for first build. Fragile.
+Autodesk Fusion on Linux, no dual boot.
+
+Windows 11 runs in KVM, owns a passed-through GPU, and uses the vendor driver. Linux stays my desktop on its own display adapter.
+
+Full build notes: https://svankina.github.io/win11fusionvm/fusion-windows-vm.html
 ```
 
-Motherboard HDMI only works if the CPU/chipset has an iGPU.
-
-## Build flow
+Alt text:
 
 ```text
-BIOS
-  enable VT-d/IOMMU
-  set Linux display adapter primary
-  |
-  v
-Linux host
-  install KVM/libvirt/OVMF/swtpm
-  |
-  v
-PCI inventory
-  find GPU IDs + IOMMU group
-  |
-  v
-VFIO
-  bind Windows GPU + audio to vfio-pci
-  |
-  v
-Windows VM
-  Q35 + OVMF + TPM + virtio disk/network
-  |
-  v
-Windows drivers
-  virtio tools + GPU vendor driver
-  |
-  v
-Fusion
-  remove temporary display
-  run on passed-through GPU
+Four diagrams summarizing a Linux host with its own display adapter, a Windows 11 VM with a passed-through GPU for Autodesk Fusion, recommended hardware topology, build flow, and daily operating rules.
 ```
 
-## Host packages
+---
 
-Ubuntu/Pop!_OS:
+## Short thread version
 
-```bash
-sudo apt update
-sudo apt install qemu-kvm libvirt-daemon-system libvirt-clients virt-manager ovmf swtpm virtiofsd
-sudo usermod -aG libvirt,kvm "$USER"
-```
+### 1/4 - Hook
 
-Log out/in.
-
-```bash
-virsh -c qemu:///system list --all
-```
-
-## Pick the Windows GPU
-
-```bash
-lspci -nn | grep -Ei 'vga|3d|audio'
-```
-
-Example:
+Attach: [`01-architecture.png`](twitter-images/01-architecture.png)
 
 ```text
-42:00.0 VGA compatible controller: AMD Radeon RX 580 [1002:67df]
-42:00.1 Audio device: AMD HDMI Audio [1002:aaf0]
+Autodesk Fusion on Linux, no dual boot.
+
+Windows 11 runs in KVM, owns a passed-through GPU, and uses the vendor driver. Linux stays my desktop on its own display adapter.
+
+Full build notes: https://svankina.github.io/win11fusionvm/fusion-windows-vm.html
 ```
 
-Check IOMMU groups:
-
-```bash
-for d in /sys/kernel/iommu_groups/*/devices/*; do
-  echo "$(basename "$(dirname "$(dirname "$d")")") $(basename "$d") $(lspci -nns "${d##*/}")"
-done | sort -V
-```
-
-Pass through GPU + audio together. Do not split an unsafe IOMMU group.
-
-## Bind guest GPU to VFIO
-
-`/etc/modprobe.d/vfio.conf`:
-
-```conf
-options vfio-pci ids=1002:67df,1002:aaf0 disable_idle_d3=1
-
-softdep amdgpu pre: vfio-pci
-softdep radeon pre: vfio-pci
-softdep snd_hda_intel pre: vfio-pci
-```
-
-```bash
-printf '%s\n' vfio vfio_pci vfio_iommu_type1 | sudo tee /etc/modules-load.d/vfio.conf
-sudo update-initramfs -u -k all
-sudo reboot
-```
-
-Verify:
-
-```bash
-for d in 0000:42:00.0 0000:42:00.1; do
-  echo -n "$d -> "
-  basename "$(readlink /sys/bus/pci/devices/$d/driver)"
-done
-```
-
-Expected: `vfio-pci` for both.
-
-## VM shape
+Alt text:
 
 ```text
-Windows 11 + Fusion
-        |
-virtio tools + vendor GPU driver
-        |
-Q35 + OVMF + TPM 2.0 + host-passthrough CPU
-        |
-virtio disk + virtio network + VFIO GPU
-        |
-KVM / QEMU / libvirt
-        |
-Linux host
+Diagram showing Linux owning one display adapter for the normal desktop while a Windows 11 VM owns a separate passed-through GPU for Autodesk Fusion.
 ```
 
-Settings:
+### 2/4 - The split
+
+Attach: [`02-hardware-topology.png`](twitter-images/02-hardware-topology.png)
 
 ```text
-Chipset     Q35
-Firmware    UEFI/OVMF
-TPM         swtpm, TPM 2.0
-CPU         host-passthrough
-vCPU/RAM    6-8 vCPU, 16-24 GB RAM
-Disk        150-250 GB, virtio
-Network     virtio
-ISOs        Windows 11 + virtio-win.iso
-Display     temporary QXL/SPICE until GPU driver works
+The trick is the split: Linux owns one display adapter. Windows owns another through VFIO.
+
+Best: iGPU + dGPU.
+Good: two dGPUs.
+Hard mode: one GPU total.
+
+If Fusion needs a real Windows GPU driver, this is the clean path.
 ```
 
-Attach both PCI functions:
-
-```xml
-<hostdev mode='subsystem' type='pci' managed='yes'>
-  <source>
-    <address domain='0x0000' bus='0x42' slot='0x00' function='0x0'/>
-  </source>
-</hostdev>
-
-<hostdev mode='subsystem' type='pci' managed='yes'>
-  <source>
-    <address domain='0x0000' bus='0x42' slot='0x00' function='0x1'/>
-  </source>
-</hostdev>
-```
-
-After Windows GPU driver works, remove the temporary display:
-
-```xml
-<video>
-  <model type='none'/>
-</video>
-```
-
-## Windows install order
+Alt text:
 
 ```text
-1. Install Windows.
-2. Install virtio guest tools.
-3. Install GPU vendor driver.
-4. Reboot.
-5. Install Fusion.
+Three hardware topology cards: iGPU plus discrete GPU is best, two discrete GPUs is good, and one GPU total is hard mode for a first build.
 ```
 
-Health check:
+### 3/4 - Build order
 
-```powershell
-Get-PnpDevice -PresentOnly -Class Display |
-  Format-List FriendlyName,Problem,ConfigManagerErrorCode
-
-Get-CimInstance Win32_VideoController |
-  Format-List Name,Status,VideoModeDescription,CurrentHorizontalResolution,CurrentVerticalResolution
-```
-
-Expected: `CM_PROB_NONE`, `OK`, real monitor resolution.
-
-## Operations
-
-Input:
+Attach: [`03-build-flow.png`](twitter-images/03-build-flow.png)
 
 ```text
-Best: USB switch or dedicated keyboard/mouse.
-Live passthrough: OK, but live-only. Do not persist your only input devices.
+Build order:
+1. Enable IOMMU.
+2. Install KVM/libvirt/OVMF/swtpm.
+3. Bind guest GPU + audio to vfio-pci.
+4. Install Windows with virtio.
+5. Install the vendor GPU driver.
+6. Remove the temporary SPICE/QXL display.
 ```
 
-Files:
-
-```bash
-sshfs fusion:C:/Users/you/Documents/FusionExports ~/fusion-stls \
-  -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,idmap=user
-```
-
-Daily:
-
-```bash
-virsh -c qemu:///system start win11-fusion
-virsh -c qemu:///system shutdown win11-fusion
-```
-
-Avoid `virsh destroy`. Some GPUs require a host reboot after forced VM poweroff.
-
-## Troubleshooting map
+Alt text:
 
 ```text
-800x600 locked       Re-enable GPU in Windows.
-Black guest display  Boot temp SPICE/QXL, fix GPU driver, remove temp display.
-No install disk      Load virtio storage driver.
-No network           Install virtio network driver.
-Linux grabs GPU      Check VFIO config, initramfs, BIOS primary display.
-Fusion GPU warning   Install vendor driver; avoid Basic Display Adapter.
+Six-step build flow from BIOS IOMMU settings through host packages, GPU inventory, VFIO binding, Windows installation, and Fusion running on the vendor GPU driver.
 ```
 
-800x600 fix:
+### 4/4 - Operations
 
-```powershell
-Get-PnpDevice -PresentOnly -Class Display |
-  Where-Object FriendlyName -match 'Radeon|NVIDIA|Intel' |
-  Enable-PnpDevice -Confirm:$false
-```
-
-Linux binding check:
-
-```bash
-lspci -k -s 42:00.0
-```
-
-Expected:
+Attach: [`04-operations.png`](twitter-images/04-operations.png)
 
 ```text
-Kernel driver in use: vfio-pci
+Two rules matter day to day:
+
+Use a real input plan: USB switch, second keyboard/mouse, or live USB passthrough.
+
+Shut the VM down cleanly. Forced poweroff can wedge some passthrough GPUs until the host reboots.
 ```
 
-## Done when
+Alt text:
 
 ```text
-[x] Linux display is on iGPU/host GPU.
-[x] Windows GPU binds to vfio-pci on Linux boot.
-[x] VM uses Q35 + OVMF + TPM + virtio disk/network.
-[x] Windows has virtio drivers.
-[x] Windows has vendor GPU driver.
-[x] Fusion runs on passed-through GPU.
-[x] Temporary emulated display is removed.
-[x] Input return path exists.
-[x] Shutdown is graceful.
+Two operating-rule cards: keep an input return path and use graceful shutdowns because forced VM poweroff can wedge passthrough GPUs.
 ```
