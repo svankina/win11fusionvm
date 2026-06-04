@@ -7,25 +7,25 @@ The setup is not Wine/RDP. Fusion runs inside Windows with the vendor GPU driver
 ## The architecture
 
 ```text
-                 ┌──────────────────────┐
-                 │      Linux host      │
-                 │ desktop/editor/etc.  │
-                 └──────────┬───────────┘
-                            │ owns
-                            ▼
-                 ┌──────────────────────┐
-                 │ iGPU or host-only GPU│───► Linux monitor
-                 └──────────────────────┘
+                 +----------------------+
+                 |      Linux host      |
+                 | desktop/editor/etc.  |
+                 +----------+-----------+
+                            | owns
+                            v
+                 +----------------------+
+                 | iGPU or host-only GPU|---> Linux monitor
+                 +----------------------+
 
-                 ┌──────────────────────┐
-                 │    Windows 11 VM     │
-                 │   Autodesk Fusion    │
-                 └──────────┬───────────┘
-                            │ owns through VFIO
-                            ▼
-                 ┌──────────────────────┐
-                 │ discrete GPU + audio │───► Fusion monitor
-                 └──────────────────────┘
+                 +----------------------+
+                 |    Windows 11 VM     |
+                 |   Autodesk Fusion    |
+                 +----------+-----------+
+                            | owns through VFIO
+                            v
+                 +----------------------+
+                 | discrete GPU + audio |---> Fusion monitor
+                 +----------------------+
 ```
 
 Best hardware:
@@ -44,28 +44,28 @@ Motherboard HDMI only works if the CPU/chipset has an iGPU.
 BIOS
   enable VT-d/IOMMU
   set Linux display adapter primary
-  │
-  ▼
+  |
+  v
 Linux host
   install KVM/libvirt/OVMF/swtpm
-  │
-  ▼
+  |
+  v
 PCI inventory
   find GPU IDs + IOMMU group
-  │
-  ▼
+  |
+  v
 VFIO
   bind Windows GPU + audio to vfio-pci
-  │
-  ▼
+  |
+  v
 Windows VM
   Q35 + OVMF + TPM + virtio disk/network
-  │
-  ▼
+  |
+  v
 Windows drivers
   virtio tools + GPU vendor driver
-  │
-  ▼
+  |
+  v
 Fusion
   remove temporary display
   run on passed-through GPU
@@ -143,15 +143,15 @@ Expected: `vfio-pci` for both.
 
 ```text
 Windows 11 + Fusion
-        │
+        |
 virtio tools + vendor GPU driver
-        │
+        |
 Q35 + OVMF + TPM 2.0 + host-passthrough CPU
-        │
+        |
 virtio disk + virtio network + VFIO GPU
-        │
+        |
 KVM / QEMU / libvirt
-        │
+        |
 Linux host
 ```
 
@@ -274,13 +274,13 @@ Kernel driver in use: vfio-pci
 ## Done when
 
 ```text
-✓ Linux display is on iGPU/host GPU.
-✓ Windows GPU binds to vfio-pci on Linux boot.
-✓ VM uses Q35 + OVMF + TPM + virtio disk/network.
-✓ Windows has virtio drivers.
-✓ Windows has vendor GPU driver.
-✓ Fusion runs on passed-through GPU.
-✓ Temporary emulated display is removed.
-✓ Input return path exists.
-✓ Shutdown is graceful.
+[x] Linux display is on iGPU/host GPU.
+[x] Windows GPU binds to vfio-pci on Linux boot.
+[x] VM uses Q35 + OVMF + TPM + virtio disk/network.
+[x] Windows has virtio drivers.
+[x] Windows has vendor GPU driver.
+[x] Fusion runs on passed-through GPU.
+[x] Temporary emulated display is removed.
+[x] Input return path exists.
+[x] Shutdown is graceful.
 ```
